@@ -29,20 +29,27 @@ jobs:
 
       - name: Create suspended TrainJobs on v2.3.0
         run: |
-          for rt in deepspeed-distributed mlx-distributed torch-distributed; do
+          # Every job sets spec.trainer.numNodes, like a normal user job. torch-bare-job has no
+          # spec.trainer at all, to check that case separately.
+          mk() {
           cat <<EOF | kubectl apply -f -
           apiVersion: trainer.kubeflow.org/v1alpha1
           kind: TrainJob
           metadata:
-            name: ${rt%%-*}-job
+            name: $1
             namespace: default
           spec:
             suspend: true
             runtimeRef:
-              name: ${rt}
+              name: $2
+          $3
           EOF
-          done
-          for j in deepspeed-job mlx-job torch-job; do
+          }
+          mk deepspeed-job deepspeed-distributed "  trainer: {numNodes: 1}"
+          mk mlx-job mlx-distributed "  trainer: {numNodes: 1}"
+          mk torch-job torch-distributed "  trainer: {numNodes: 1}"
+          mk torch-bare-job torch-distributed ""
+          for j in deepspeed-job mlx-job torch-job torch-bare-job; do
             for i in $(seq 1 30); do kubectl get jobset "$j" >/dev/null 2>&1 && break; sleep 2; done
             echo "$j jobset suspend=$(kubectl get jobset $j -o jsonpath='{.spec.suspend}')"
             kubectl get jobset "$j" -o json > "before-$j.json"
@@ -59,11 +66,11 @@ jobs:
 
       - name: Resume and observe
         run: |
-          for j in deepspeed-job mlx-job torch-job; do
+          for j in deepspeed-job mlx-job torch-job torch-bare-job; do
             kubectl patch trainjob "$j" --type merge -p '{"spec":{"suspend":false}}'
           done
           sleep 90
-          for j in deepspeed-job mlx-job torch-job; do
+          for j in deepspeed-job mlx-job torch-job torch-bare-job; do
             echo "=== $j"
             echo "trainjob spec.suspend=$(kubectl get trainjob $j -o jsonpath='{.spec.suspend}')"
             kubectl get trainjob "$j" -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
