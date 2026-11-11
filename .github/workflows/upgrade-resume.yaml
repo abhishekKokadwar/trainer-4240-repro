@@ -1,0 +1,94 @@
+name: Trainer 2.3 -> 2.4 upgrade, resume suspended TrainJobs
+
+on:
+  push:
+    branches: [repro/2.4-upgrade-resume]
+  workflow_dispatch:
+
+jobs:
+  repro:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Kind cluster
+        run: |
+          curl -sLo kind https://kind.sigs.k8s.io/dl/v0.29.0/kind-linux-amd64 && chmod +x kind && sudo mv kind /usr/local/bin/
+          kind create cluster --image kindest/node:v1.32.3 --wait 5m
+
+      - name: Check out Trainer v2.3.0 and v2.4.0
+        run: |
+          git clone -q https://github.com/kubeflow/trainer.git t23 && git -C t23 checkout -q v2.3.0
+          git clone -q https://github.com/kubeflow/trainer.git t24 && git -C t24 checkout -q v2.4.0
+
+      - name: Install v2.3.0
+        run: |
+          kubectl apply --server-side -k t23/manifests/overlays/manager
+          kubectl wait deploy/kubeflow-trainer-controller-manager -n kubeflow-system --for=condition=available --timeout 5m
+          for i in $(seq 1 10); do kubectl apply --server-side -k t23/manifests/overlays/runtimes && break; sleep 10; done
+          kubectl get deploy -n kubeflow-system -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.template.spec.containers[0].image}{"\n"}{end}'
+
+      - name: Create suspended TrainJobs on v2.3.0
+        run: |
+          for rt in deepspeed-distributed mlx-distributed torch-distributed; do
+          cat <<EOF | kubectl apply -f -
+          apiVersion: trainer.kubeflow.org/v1alpha1
+          kind: TrainJob
+          metadata:
+            name: ${rt%%-*}-job
+            namespace: default
+          spec:
+            suspend: true
+            runtimeRef:
+              name: ${rt}
+          EOF
+          done
+          for j in deepspeed-job mlx-job torch-job; do
+            for i in $(seq 1 30); do kubectl get jobset "$j" >/dev/null 2>&1 && break; sleep 2; done
+            echo "$j jobset suspend=$(kubectl get jobset $j -o jsonpath='{.spec.suspend}')"
+            kubectl get jobset "$j" -o json > "before-$j.json"
+          done
+
+      - name: Upgrade to v2.4.0
+        run: |
+          kubectl apply --server-side --force-conflicts -k t24/manifests/overlays/manager
+          kubectl rollout status deploy/kubeflow-trainer-controller-manager -n kubeflow-system --timeout 5m
+          kubectl wait pods -n kubeflow-system --all --for=condition=ready --timeout 5m
+          for i in $(seq 1 10); do kubectl apply --server-side --force-conflicts -k t24/manifests/overlays/runtimes && break; sleep 10; done
+          kubectl get deploy -n kubeflow-system -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.template.spec.containers[0].image}{"\n"}{end}'
+
+      - name: Resume and observe
+        run: |
+          for j in deepspeed-job mlx-job torch-job; do
+            kubectl patch trainjob "$j" --type merge -p '{"spec":{"suspend":false}}'
+          done
+          sleep 90
+          for j in deepspeed-job mlx-job torch-job; do
+            echo "=== $j"
+            echo "trainjob spec.suspend=$(kubectl get trainjob $j -o jsonpath='{.spec.suspend}')"
+            kubectl get trainjob "$j" -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+            echo "jobset spec.suspend=$(kubectl get jobset $j -o jsonpath='{.spec.suspend}')"
+            kubectl get jobset "$j" -o json > "after-$j.json"
+          done | tee result.txt
+          kubectl get events -A --field-selector type=Warning | tee warnings.txt
+          kubectl logs -n kubeflow-system deploy/kubeflow-trainer-controller-manager > controller.log
+          echo "=== controller log lines mentioning immutable: $(grep -c 'immutable' controller.log)"
+          grep -m5 'immutable' controller.log | cut -c1-1500 || true
+
+      - name: Env diff of the rejected update (launcher and node)
+        run: |
+          # What 2.4 wants to write, from the controller log, versus what the 2.3 JobSet has.
+          for j in deepspeed-job mlx-job; do
+            echo "=== $j: env names per container in the existing JobSet"
+            jq -r '.spec.replicatedJobs[] | .name as $r | .template.spec.template.spec.containers[] | "\($r)/\(.name): \([.env[]?.name] | join(","))"' "before-$j.json"
+          done
+          echo "=== PRTE_ env names in the controller log"
+          grep -o 'PRTE_[A-Z_]*' controller.log | sort | uniq -c || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: upgrade-resume
+          path: |
+            *.json
+            *.txt
+            controller.log
