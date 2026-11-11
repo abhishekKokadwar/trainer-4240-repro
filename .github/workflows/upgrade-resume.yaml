@@ -52,7 +52,8 @@ jobs:
         run: |
           kubectl apply --server-side --force-conflicts -k t24/manifests/overlays/manager
           kubectl rollout status deploy/kubeflow-trainer-controller-manager -n kubeflow-system --timeout 5m
-          kubectl wait pods -n kubeflow-system --all --for=condition=ready --timeout 5m
+          kubectl rollout status deploy/jobset-controller-manager -n kubeflow-system --timeout 5m
+          sleep 20  # let the new webhook server come up
           for i in $(seq 1 10); do kubectl apply --server-side --force-conflicts -k t24/manifests/overlays/runtimes && break; sleep 10; done
           kubectl get deploy -n kubeflow-system -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.template.spec.containers[0].image}{"\n"}{end}'
 
