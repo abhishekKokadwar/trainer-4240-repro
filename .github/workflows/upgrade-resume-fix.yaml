@@ -94,7 +94,7 @@ jobs:
         run: |
           # Label the node so a nodeSelector from runtimePatches still schedules.
           kubectl label node --all repro=yes --overwrite
-          kubectl patch trainjob deepspeed-job --type merge -p '{"spec":{"runtimePatches":[{"manager":"repro","trainingRuntimeSpec":{"template":{"spec":{"replicatedJobs":[{"name":"launcher","template":{"spec":{"template":{"spec":{"nodeSelector":{"repro":"yes"}}}}}}]}}}}]}}' || echo "runtimePatches patch rejected (schema differs), skipping"
+          kubectl patch trainjob deepspeed-job --type merge -p '{"spec":{"runtimePatches":[{"manager":"repro.io/test","trainingRuntimeSpec":{"template":{"spec":{"replicatedJobs":[{"name":"launcher","template":{"spec":{"template":{"spec":{"nodeSelector":{"repro":"yes"}}}}}}]}}}}]}}' || echo "runtimePatches patch rejected (schema differs), skipping"
           sleep 15
 
       - name: Resume and observe
