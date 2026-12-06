@@ -1,0 +1,130 @@
+name: 4441 fix check (unit + 2.3 upgrade resume)
+
+on:
+  push:
+    branches: [repro/4441-fix]
+  workflow_dispatch:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: abhishekKokadwar/trainer
+          ref: fix/suspended-resume-mutable-only
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test ./pkg/runtime/framework/plugins/jobset/... -count=1
+
+  upgrade-resume:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: master
+            repo: kubeflow/trainer
+            ref: master
+          - name: fix
+            repo: abhishekKokadwar/trainer
+            ref: fix/suspended-resume-mutable-only
+    steps:
+      - name: Kind cluster
+        run: |
+          curl -sLo kind https://kind.sigs.k8s.io/dl/v0.29.0/kind-linux-amd64 && chmod +x kind && sudo mv kind /usr/local/bin/
+          kind create cluster --image kindest/node:v1.32.3 --wait 5m
+
+      - name: Check out Trainer v2.3.0 and the controller under test
+        run: |
+          git clone -q https://github.com/kubeflow/trainer.git t23 && git -C t23 checkout -q v2.3.0
+          git clone -q --branch ${{ matrix.ref }} https://github.com/${{ matrix.repo }}.git tnew
+          git -C tnew log -1 --oneline
+
+      - name: Build controller image
+        run: |
+          docker build -q -t local/trainer-controller-manager:test -f tnew/cmd/trainer-controller-manager/Dockerfile tnew
+          kind load docker-image local/trainer-controller-manager:test
+
+      - name: Install v2.3.0
+        run: |
+          kubectl apply --server-side -k t23/manifests/overlays/manager
+          kubectl wait deploy/kubeflow-trainer-controller-manager -n kubeflow-system --for=condition=available --timeout 5m
+          for i in $(seq 1 10); do kubectl apply --server-side -k t23/manifests/overlays/runtimes && break; sleep 10; done
+
+      - name: Create suspended TrainJobs on v2.3.0
+        run: |
+          mk() {
+          cat <<YAML | kubectl apply -f -
+          apiVersion: trainer.kubeflow.org/v1alpha1
+          kind: TrainJob
+          metadata:
+            name: $1
+            namespace: default
+          spec:
+            suspend: true
+            runtimeRef:
+              name: $2
+          $3
+          YAML
+          }
+          mk deepspeed-job deepspeed-distributed "  trainer: {numNodes: 1}"
+          mk mlx-job mlx-distributed "  trainer: {numNodes: 1}"
+          mk torch-job torch-distributed "  trainer: {numNodes: 1}"
+          mk torch-bare-job torch-distributed ""
+          for j in deepspeed-job mlx-job torch-job torch-bare-job; do
+            for i in $(seq 1 30); do kubectl get jobset "$j" >/dev/null 2>&1 && break; sleep 2; done
+            kubectl get jobset "$j" -o json > "before-$j.json"
+          done
+
+      - name: Upgrade to the controller under test
+        run: |
+          kubectl apply --server-side --force-conflicts -k tnew/manifests/overlays/manager
+          kubectl set image -n kubeflow-system deploy/kubeflow-trainer-controller-manager manager=local/trainer-controller-manager:test
+          kubectl patch -n kubeflow-system deploy/kubeflow-trainer-controller-manager --type json \
+            -p '[{"op":"replace","path":"/spec/template/spec/containers/0/imagePullPolicy","value":"IfNotPresent"}]'
+          kubectl rollout status deploy/kubeflow-trainer-controller-manager -n kubeflow-system --timeout 5m
+          kubectl rollout status deploy/jobset-controller-manager -n kubeflow-system --timeout 5m
+          sleep 20
+          for i in $(seq 1 10); do kubectl apply --server-side --force-conflicts -k tnew/manifests/overlays/runtimes && break; sleep 10; done
+
+      - name: Mutable field change while suspended (Kueue-style nodeSelector)
+        run: |
+          # Label the node so a nodeSelector from runtimePatches still schedules.
+          kubectl label node --all repro=yes --overwrite
+          kubectl patch trainjob deepspeed-job --type merge -p '{"spec":{"runtimePatches":[{"manager":"repro","trainingRuntimeSpec":{"template":{"spec":{"replicatedJobs":[{"name":"launcher","template":{"spec":{"template":{"spec":{"nodeSelector":{"repro":"yes"}}}}}}]}}}}]}}' || echo "runtimePatches patch rejected (schema differs), skipping"
+          sleep 15
+
+      - name: Resume and observe
+        run: |
+          for j in deepspeed-job mlx-job torch-job torch-bare-job; do
+            kubectl patch trainjob "$j" --type merge -p '{"spec":{"suspend":false}}'
+          done
+          sleep 90
+          for j in deepspeed-job mlx-job torch-job torch-bare-job; do
+            echo "=== $j jobset spec.suspend=$(kubectl get jobset $j -o jsonpath='{.spec.suspend}')"
+            kubectl get trainjob "$j" -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+            kubectl get jobset "$j" -o json > "after-$j.json"
+          done | tee result.txt
+          echo "=== deepspeed launcher nodeSelector after: $(jq -c '.spec.replicatedJobs[]|select(.name=="launcher")|.template.spec.template.spec.nodeSelector' after-deepspeed-job.json)" | tee -a result.txt
+          echo "=== launcher env names before/after (must match on fix):" | tee -a result.txt
+          for f in before after; do jq -r '[.spec.replicatedJobs[]|select(.name=="launcher")|.template.spec.template.spec.containers[].env[]?.name]|join(",")' $f-deepspeed-job.json; done | tee -a result.txt
+          kubectl get pods -A -l jobset.sigs.k8s.io/jobset-name | tee -a result.txt
+          kubectl logs -n kubeflow-system deploy/kubeflow-trainer-controller-manager > controller.log
+          echo "=== immutable errors in controller log: $(grep -c 'immutable' controller.log)" | tee -a result.txt
+
+      - name: Verdict
+        run: |
+          n=$(grep -c 'jobset spec.suspend=false' result.txt); echo "resumed JobSets: $n/4"
+          [ "$n" = 4 ]
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: upgrade-resume-${{ matrix.name }}
+          path: |
+            *.json
+            *.txt
+            controller.log
