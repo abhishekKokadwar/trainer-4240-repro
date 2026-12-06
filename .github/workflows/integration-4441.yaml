@@ -1,0 +1,29 @@
+name: 4441 fix integration tests
+
+on:
+  push:
+    branches: [repro/4441-fix]
+    paths: [.github/workflows/integration-4441.yaml]
+  workflow_dispatch:
+
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: master, repo: kubeflow/trainer, ref: master}
+          - {name: fix, repo: abhishekKokadwar/trainer, ref: fix/suspended-resume-mutable-only}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.ref }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: make test-integration 2>&1 | tee it.log; exit ${PIPESTATUS[0]}
+      - if: always()
+        run: grep -E "^\s*\[FAIL\]|Ran [0-9]+ of|FAIL!|SUCCESS!" it.log | sort -u | head -40
