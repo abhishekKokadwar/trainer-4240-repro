@@ -1,4 +1,4 @@
-name: 4441 fix integration tests
+name: 4610 fix check (unit + lint + integration)
 
 on:
   push:
@@ -7,23 +7,24 @@ on:
   workflow_dispatch:
 
 jobs:
-  integration:
+  check:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {name: master, repo: kubeflow/trainer, ref: master}
-          - {name: fix, repo: abhishekKokadwar/trainer, ref: fix/suspended-resume-mutable-only}
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: ${{ matrix.repo }}
-          ref: ${{ matrix.ref }}
+          repository: abhishekKokadwar/trainer
+          ref: fix/runtime-patches-jobset-locked-fields
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: make test-integration 2>&1 | tee it.log; exit ${PIPESTATUS[0]}
+      - name: unit
+        run: go test ./pkg/runtime/... ./pkg/webhooks/... 2>&1 | tail -40
+      - name: unit (strict)
+        run: go test ./pkg/runtime/framework/plugins/jobset/ -run 'TestValidate|TestBuild' -v 2>&1 | grep -E '^(--- FAIL|FAIL|ok|PASS)|locked|mutable' | head -60; go test ./pkg/runtime/framework/plugins/jobset/
+      - name: lint
+        run: make golangci-lint 2>&1 | tail -30
+      - name: integration
+        run: make test-integration 2>&1 | tee it.log; exit ${PIPESTATUS[0]}
       - if: always()
         run: grep -E "^\s*\[FAIL\]|Ran [0-9]+ of|FAIL!|SUCCESS!" it.log | sort -u | head -40
