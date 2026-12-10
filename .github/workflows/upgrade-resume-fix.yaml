@@ -1,4 +1,4 @@
-name: 4441 fix check (unit + 2.3 upgrade resume)
+name: 4127 Volcano resume check (master -> controller under test)
 
 on:
   push:
@@ -6,56 +6,109 @@ on:
   workflow_dispatch:
 
 jobs:
-  unit:
+  volcano-resume:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: abhishekKokadwar/trainer
-          ref: fix/suspended-resume-mutable-only
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - run: go test ./pkg/runtime/framework/plugins/jobset/... -count=1
-
-  upgrade-resume:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: master
+          - name: master-control
             repo: kubeflow/trainer
             ref: master
-          - name: fix
+          - name: pr4127
             repo: abhishekKokadwar/trainer
-            ref: fix/suspended-resume-mutable-only
+            ref: fix/volcano-podgroup-priority-class
+          - name: pr4127-plus-4611
+            repo: abhishekKokadwar/trainer
+            ref: wip/4127-4611
     steps:
       - name: Kind cluster
         run: |
           curl -sLo kind https://kind.sigs.k8s.io/dl/v0.29.0/kind-linux-amd64 && chmod +x kind && sudo mv kind /usr/local/bin/
           kind create cluster --image kindest/node:v1.32.3 --wait 5m
 
-      - name: Check out Trainer v2.3.0 and the controller under test
+      - name: Install Volcano
         run: |
-          git clone -q https://github.com/kubeflow/trainer.git t23 && git -C t23 checkout -q v2.3.0
-          git clone -q --branch ${{ matrix.ref }} https://github.com/${{ matrix.repo }}.git tnew
-          git -C tnew log -1 --oneline
+          kubectl apply --server-side -f https://raw.githubusercontent.com/volcano-sh/volcano/release-1.13/installer/volcano-development.yaml
+          kubectl wait deploy --all -n volcano-system --for=condition=available --timeout 5m
+          kubectl get crd podgroups.scheduling.volcano.sh
 
-      - name: Build controller image
+      - name: Check out master and the controller under test
         run: |
-          docker build -q -t local/trainer-controller-manager:test -f tnew/cmd/trainer-controller-manager/Dockerfile tnew
-          kind load docker-image local/trainer-controller-manager:test
+          git clone -q --depth 1 https://github.com/kubeflow/trainer.git tbase
+          git clone -q --depth 1 --branch ${{ matrix.ref }} https://github.com/${{ matrix.repo }}.git tnew
+          echo "base: $(git -C tbase log -1 --oneline)"; echo "new: $(git -C tnew log -1 --oneline)"
 
-      - name: Install v2.3.0
+      - name: Build controller images
         run: |
-          kubectl apply --server-side -k t23/manifests/overlays/manager
-          kubectl wait deploy/kubeflow-trainer-controller-manager -n kubeflow-system --for=condition=available --timeout 5m
-          for i in $(seq 1 10); do kubectl apply --server-side -k t23/manifests/overlays/runtimes && break; sleep 10; done
+          docker build -q -t local/trainer-controller-manager:base -f tbase/cmd/trainer-controller-manager/Dockerfile tbase
+          docker build -q -t local/trainer-controller-manager:new -f tnew/cmd/trainer-controller-manager/Dockerfile tnew
+          kind load docker-image local/trainer-controller-manager:base local/trainer-controller-manager:new
 
-      - name: Create suspended TrainJobs on v2.3.0
+      - name: Install master controller
         run: |
+          kubectl apply --server-side -k tbase/manifests/overlays/manager
+          kubectl set image -n kubeflow-system deploy/kubeflow-trainer-controller-manager manager=local/trainer-controller-manager:base
+          kubectl patch -n kubeflow-system deploy/kubeflow-trainer-controller-manager --type json \
+            -p '[{"op":"replace","path":"/spec/template/spec/containers/0/imagePullPolicy","value":"IfNotPresent"}]'
+          kubectl rollout status deploy/kubeflow-trainer-controller-manager -n kubeflow-system --timeout 5m
+          kubectl rollout status deploy/jobset-controller-manager -n kubeflow-system --timeout 5m
+
+      - name: Volcano runtime and a suspended TrainJob on master
+        run: |
+          cat <<'YAML' > runtime.yaml
+          apiVersion: scheduling.k8s.io/v1
+          kind: PriorityClass
+          metadata:
+            name: high
+          value: 1000
+          ---
+          apiVersion: trainer.kubeflow.org/v1alpha1
+          kind: TrainingRuntime
+          metadata:
+            name: volcano-rt
+            namespace: default
+          spec:
+            mlPolicy:
+              numNodes: 1
+            podGroupPolicy:
+              volcano: {}
+            template:
+              spec:
+                replicatedJobs:
+                  - name: dataset-initializer
+                    template:
+                      metadata:
+                        labels:
+                          trainer.kubeflow.org/trainjob-ancestor-step: dataset-initializer
+                      spec:
+                        template:
+                          spec:
+                            schedulerName: volcano
+                            containers:
+                              - name: dataset-initializer
+                                image: busybox:1.36
+                                command: ["sh", "-c", "echo init"]
+                  - name: node
+                    dependsOn:
+                      - name: dataset-initializer
+                        status: Complete
+                    template:
+                      metadata:
+                        labels:
+                          trainer.kubeflow.org/trainjob-ancestor-step: trainer
+                      spec:
+                        template:
+                          spec:
+                            schedulerName: volcano
+                            priorityClassName: high
+                            containers:
+                              - name: node
+                                image: busybox:1.36
+                                command: ["sh", "-c", "echo train; sleep 5"]
+          YAML
+          for i in $(seq 1 20); do kubectl apply -f runtime.yaml && break; sleep 10; done
           mk() {
           cat <<YAML | kubectl apply -f -
           apiVersion: trainer.kubeflow.org/v1alpha1
@@ -64,67 +117,63 @@ jobs:
             name: $1
             namespace: default
           spec:
-            suspend: true
+            suspend: $2
             runtimeRef:
-              name: $2
-          $3
+              apiGroup: trainer.kubeflow.org
+              kind: TrainingRuntime
+              name: volcano-rt
           YAML
           }
-          mk deepspeed-job deepspeed-distributed "  trainer: {numNodes: 1}"
-          mk mlx-job mlx-distributed "  trainer: {numNodes: 1}"
-          mk torch-job torch-distributed "  trainer: {numNodes: 1}"
-          mk torch-bare-job torch-distributed ""
-          for j in deepspeed-job mlx-job torch-job torch-bare-job; do
-            for i in $(seq 1 30); do kubectl get jobset "$j" >/dev/null 2>&1 && break; sleep 2; done
-            kubectl get jobset "$j" -o json > "before-$j.json"
-          done
+          mk old-job true
+          for i in $(seq 1 30); do kubectl get jobset old-job >/dev/null 2>&1 && break; sleep 2; done
+          kubectl get jobset old-job -o json > before-old-job.json
+          echo "before: $(jq -c '[.spec.replicatedJobs[]|{(.name): .template.spec.template.spec.priorityClassName}]|add' before-old-job.json)"
 
-      - name: Upgrade to the controller under test
+      - name: Swap in the controller under test
         run: |
           kubectl apply --server-side --force-conflicts -k tnew/manifests/overlays/manager
-          kubectl set image -n kubeflow-system deploy/kubeflow-trainer-controller-manager manager=local/trainer-controller-manager:test
+          kubectl set image -n kubeflow-system deploy/kubeflow-trainer-controller-manager manager=local/trainer-controller-manager:new
           kubectl patch -n kubeflow-system deploy/kubeflow-trainer-controller-manager --type json \
             -p '[{"op":"replace","path":"/spec/template/spec/containers/0/imagePullPolicy","value":"IfNotPresent"}]'
           kubectl rollout status deploy/kubeflow-trainer-controller-manager -n kubeflow-system --timeout 5m
           kubectl rollout status deploy/jobset-controller-manager -n kubeflow-system --timeout 5m
-          sleep 20
-          for i in $(seq 1 10); do kubectl apply --server-side --force-conflicts -k tnew/manifests/overlays/runtimes && break; sleep 10; done
+          sleep 30
+          kubectl logs -n kubeflow-system deploy/kubeflow-trainer-controller-manager > controller-suspended.log
+          echo "errors while still suspended: $(grep -ci 'immutable\|forbidden' controller-suspended.log)"
 
-      - name: Mutable field change while suspended (Kueue-style nodeSelector)
+      - name: Resume the old job and create a fresh one
         run: |
-          # Label the node so a nodeSelector from runtimePatches still schedules.
-          kubectl label node --all repro=yes --overwrite
-          kubectl patch trainjob deepspeed-job --type merge -p '{"spec":{"runtimePatches":[{"manager":"repro.io/test","trainingRuntimeSpec":{"template":{"spec":{"replicatedJobs":[{"name":"launcher","template":{"spec":{"template":{"spec":{"nodeSelector":{"repro":"yes"}}}}}}]}}}}]}}' || echo "runtimePatches patch rejected (schema differs), skipping"
-          sleep 15
-
-      - name: Resume and observe
-        run: |
-          for j in deepspeed-job mlx-job torch-job torch-bare-job; do
-            kubectl patch trainjob "$j" --type merge -p '{"spec":{"suspend":false}}'
-          done
+          kubectl patch trainjob old-job --type merge -p '{"spec":{"suspend":false}}'
+          cat <<YAML | kubectl apply -f -
+          apiVersion: trainer.kubeflow.org/v1alpha1
+          kind: TrainJob
+          metadata:
+            name: fresh-job
+            namespace: default
+          spec:
+            runtimeRef:
+              apiGroup: trainer.kubeflow.org
+              kind: TrainingRuntime
+              name: volcano-rt
+          YAML
           sleep 90
-          for j in deepspeed-job mlx-job torch-job torch-bare-job; do
-            echo "=== $j jobset spec.suspend=$(kubectl get jobset $j -o jsonpath='{.spec.suspend}')"
-            kubectl get trainjob "$j" -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
-            kubectl get jobset "$j" -o json > "after-$j.json"
+          for j in old-job fresh-job; do
+            kubectl get jobset "$j" -o json > "after-$j.json" || true
+            echo "=== $j jobset spec.suspend=$(jq -r '.spec.suspend' after-$j.json)"
+            echo "    pod template priorityClassName: $(jq -c '[.spec.replicatedJobs[]|{(.name): .template.spec.template.spec.priorityClassName}]|add' after-$j.json)"
+            echo "    podgroup priorityClassName: $(kubectl get podgroups.scheduling.volcano.sh $j -o jsonpath='{.spec.priorityClassName}' 2>/dev/null)"
+            echo "    trainjob conditions: $(kubectl get trainjob $j -o jsonpath='{range .status.conditions[*]}{.type}={.status}/{.reason} {end}')"
           done | tee result.txt
-          echo "=== deepspeed launcher nodeSelector after: $(jq -c '.spec.replicatedJobs[]|select(.name=="launcher")|.template.spec.template.spec.nodeSelector' after-deepspeed-job.json)" | tee -a result.txt
-          echo "=== launcher env names before/after (must match on fix):" | tee -a result.txt
-          for f in before after; do jq -r '[.spec.replicatedJobs[]|select(.name=="launcher")|.template.spec.template.spec.containers[].env[]?.name]|join(",")' $f-deepspeed-job.json; done | tee -a result.txt
-          kubectl get pods -A -l jobset.sigs.k8s.io/jobset-name | tee -a result.txt
+          kubectl get pods -o wide | tee -a result.txt
           kubectl logs -n kubeflow-system deploy/kubeflow-trainer-controller-manager > controller.log
-          echo "=== immutable errors in controller log: $(grep -c 'immutable' controller.log)" | tee -a result.txt
-
-      - name: Verdict
-        run: |
-          n=$(grep -c 'jobset spec.suspend=false' result.txt); echo "resumed JobSets: $n/4"
-          [ "$n" = 4 ]
+          echo "=== immutable/forbidden errors in controller log: $(grep -ci 'immutable\|forbidden' controller.log)" | tee -a result.txt
+          grep -i 'immutable\|forbidden' controller.log | head -3 | cut -c1-600 | tee -a result.txt
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: upgrade-resume-${{ matrix.name }}
+          name: volcano-resume-${{ matrix.name }}
           path: |
             *.json
             *.txt
-            controller.log
+            *.log
