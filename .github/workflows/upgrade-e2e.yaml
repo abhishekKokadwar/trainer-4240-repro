@@ -59,6 +59,8 @@ jobs:
           kubectl get trainjob,jobset -n upgrade-e2e -o yaml > objects.yaml || true
           kubectl logs -n kubeflow-system deploy/kubeflow-trainer-controller-manager > controller.log || true
           echo "immutable lines: $(grep -c immutable controller.log || true)"
+          { kubectl get pods,events -n upgrade-e2e -o wide; kubectl describe pods -n upgrade-e2e; } > pods.txt 2>&1 || true
+          for p in $(kubectl get pods -n upgrade-e2e -o name); do echo "== $p"; kubectl logs -n upgrade-e2e $p --all-containers --tail 200; done > pod-logs.txt 2>&1 || true
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -68,3 +70,5 @@ jobs:
             run.log
             objects.yaml
             controller.log
+            pods.txt
+            pod-logs.txt
