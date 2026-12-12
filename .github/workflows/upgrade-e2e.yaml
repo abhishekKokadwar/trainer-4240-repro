@@ -1,0 +1,64 @@
+name: Upgrade E2E prototype (kubeflow/trainer#4661)
+
+on:
+  push:
+    branches: [repro/upgrade-e2e]
+  workflow_dispatch:
+
+jobs:
+  upgrade-e2e:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # master + suite, from v2.3.0: should FAIL (the #4441 break).
+          - name: master-from-v2.3.0
+            ref: test/e2e-upgrade
+            from: v2.3.0
+          # master + suite + #4611, from v2.3.0: should PASS.
+          - name: pr4611-from-v2.3.0
+            ref: wip/upgrade-e2e-4611
+            from: v2.3.0
+          # master + suite, default version (latest release): what CI would run.
+          - name: master-from-latest
+            ref: test/e2e-upgrade
+            from: ""
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune -af
+          df -h /
+
+      - uses: actions/checkout@v4
+        with:
+          repository: abhishekKokadwar/trainer
+          ref: ${{ matrix.ref }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: make test-e2e-upgrade
+        run: |
+          if [ -n "${{ matrix.from }}" ]; then export UPGRADE_FROM_VERSION=${{ matrix.from }}; fi
+          make test-e2e-upgrade K8S_VERSION=1.32.3 2>&1 | tee run.log
+
+      - name: Collect
+        if: always()
+        run: |
+          kubectl get trainjob,jobset -n upgrade-e2e -o yaml > objects.yaml || true
+          kubectl logs -n kubeflow-system deploy/kubeflow-trainer-controller-manager > controller.log || true
+          echo "immutable lines: $(grep -c immutable controller.log || true)"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            run.log
+            objects.yaml
+            controller.log
