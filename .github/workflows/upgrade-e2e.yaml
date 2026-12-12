@@ -29,9 +29,13 @@ jobs:
     steps:
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost /usr/local/.ghcup
           docker system prune -af
-          df -h /
+          # The runtime images are ~10 GB each: put Docker (and so the Kind node) on the larger /mnt disk.
+          sudo systemctl stop docker
+          echo '{"data-root": "/mnt/docker"}' | sudo tee /etc/docker/daemon.json
+          sudo systemctl start docker
+          df -h / /mnt
 
       - uses: actions/checkout@v4
         with:
@@ -44,6 +48,7 @@ jobs:
 
       - name: make test-e2e-upgrade
         run: |
+          set -o pipefail
           if [ -n "${{ matrix.from }}" ]; then export UPGRADE_FROM_VERSION=${{ matrix.from }}; fi
           make test-e2e-upgrade K8S_VERSION=1.32.3 2>&1 | tee run.log
 
