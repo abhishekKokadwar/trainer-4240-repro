@@ -33,9 +33,10 @@ jobs:
           docker system prune -af
           # The runtime images are ~10 GB each: put Docker (and so the Kind node) on the larger /mnt disk.
           sudo systemctl stop docker
-          echo '{"data-root": "/mnt/docker"}' | sudo tee /etc/docker/daemon.json
+          echo '{"data-root": "/mnt/docker", "features": {"containerd-snapshotter": false}}' | sudo tee /etc/docker/daemon.json
           sudo systemctl start docker
           df -h / /mnt
+          docker info --format "storage={{.Driver}} root={{.DockerRootDir}}"
 
       - uses: actions/checkout@v4
         with:
