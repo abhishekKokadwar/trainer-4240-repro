@@ -1,9 +1,12 @@
-name: Upgrade E2E prototype (kubeflow/trainer#4661)
+name: Two-host MPI diagnostic (v2.3.0 and PR 4611)
 
 on:
   push:
     branches: [repro/upgrade-e2e]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   upgrade-e2e:
@@ -14,18 +17,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # master + suite, from v2.3.0: should FAIL (the #4441 break).
-          - name: master-from-v2.3.0
-            ref: test/e2e-upgrade
-            from: v2.3.0
-          # master + suite + #4611, from v2.3.0: should PASS.
-          - name: pr4611-from-v2.3.0
-            ref: wip/upgrade-e2e-4611
-            from: v2.3.0
-          # master + suite, default version (latest release): what CI would run.
-          - name: master-from-latest
-            ref: test/e2e-upgrade
-            from: ""
+          - name: unchanged-v2.3.0
+            upgrade: "no"
+          - name: v2.3.0-to-4611
+            upgrade: "yes"
+    env:
+      UPGRADE_FROM_VERSION: v2.3.0
+      DEPLOY_UPGRADE: ${{ matrix.upgrade }}
     steps:
       - name: Free disk space
         run: |
@@ -41,26 +39,93 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: abhishekKokadwar/trainer
-          ref: ${{ matrix.ref }}
+          ref: 2ff77acd0a1ce1f54d7286086aa0d8ca4f149a33
+          persist-credentials: false
 
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
 
-      - name: make test-e2e-upgrade
+      - name: Instrument run 5 in the disposable checkout
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+
+          setup = Path('hack/e2e-setup-cluster.sh')
+          text = setup.read_text()
+          marker = '# 3. Deploy Control Plane & Runtimes'
+          assert text.count(marker) == 1
+          setup.write_text(text.replace(marker, '''if [ "$DEPLOY_UPGRADE" = no ]; then
+            echo "Control: keep v2.3.0 after the identical build and image load"
+            exit 0
+          fi
+          ''' + marker))
+
+          test = Path('test/e2e-upgrade/upgrade_test.go')
+          text = test.read_text()
+          # Retain the disposable namespace through artifact collection, even on success.
+          start = text.index('ginkgo.DeferCleanup(')
+          end = text.index('trainJobs := suspendedTrainJobs()', start)
+          text = text[:start] + text[end:]
+          old = '[]string{"sh", "-c", `test "$(mpirun hostname | sort -u | wc -l)" -eq 2`}'
+          assert text.count(old) == 1
+          script = r'''set -eo pipefail
+          echo "launcher=$(hostname)"
+          command -v mpirun
+          mpirun --version
+          echo "mounted /etc/mpi/hostfile:"
+          cat /etc/mpi/hostfile
+          echo "MPI hostnames:"
+          set +e
+          mpirun hostname 2> >(tee /tmp/mpi-stderr >&2) | tee /tmp/mpi-hostnames
+          rc=("${PIPESTATUS[@]}")
+          wait
+          echo "mpirun exit=${rc[0]} tee exit=${rc[1]}"
+          test "$(sort -u /tmp/mpi-hostnames | wc -l)" -eq 2
+          check=$?
+          echo "two-host assertion exit=$check"
+          if [ "${rc[0]}" -ne 0 ]; then exit "${rc[0]}"; fi
+          if [ "${rc[1]}" -ne 0 ]; then exit "${rc[1]}"; fi
+          exit "$check"'''
+          test.write_text(text.replace(old, '[]string{"bash", "-c", ' + json.dumps(script) + '}'))
+          PY
+          bash -n hack/e2e-setup-cluster.sh
+          git diff --check
+          git rev-parse HEAD
+          nproc
+          free -h
+
+      - name: Run the same suspend and resume suite
         run: |
           set -o pipefail
-          if [ -n "${{ matrix.from }}" ]; then export UPGRADE_FROM_VERSION=${{ matrix.from }}; fi
           make test-e2e-upgrade K8S_VERSION=1.32.3 2>&1 | tee run.log
 
-      - name: Collect
+      - name: Collect MPI evidence
         if: always()
+        shell: bash
         run: |
-          kubectl get trainjob,jobset -n upgrade-e2e -o yaml > objects.yaml || true
-          kubectl logs -n kubeflow-system deploy/kubeflow-trainer-controller-manager > controller.log || true
-          echo "immutable lines: $(grep -c immutable controller.log || true)"
-          { kubectl get pods,events -n upgrade-e2e -o wide; kubectl describe pods -n upgrade-e2e; } > pods.txt 2>&1 || true
-          for p in $(kubectl get pods -n upgrade-e2e -o name); do echo "== $p"; kubectl logs -n upgrade-e2e $p --all-containers --tail 200; done > pod-logs.txt 2>&1 || true
+          set +e
+          k() { kubectl --request-timeout=30s -n upgrade-e2e "$@"; }
+          k get trainjob,jobset -o yaml > objects.yaml
+          k get configmap deepspeed-mpi-hostfile -o yaml > hostfile-configmap.yaml
+          kubectl -n kubeflow-system get deployments -o wide > deployments.txt
+          kubectl logs -n kubeflow-system deploy/kubeflow-trainer-controller-manager > controller.log
+          { k get pods,events -o wide; k describe pods; k describe jobsets; } > pods.txt 2>&1
+          { df -h / /mnt; kubectl describe nodes; } > runner.txt 2>&1
+          mkdir -p logs
+          for p in $(k get pods -o name); do
+            name=${p#pod/}
+            k get "$p" -o jsonpath='{.status.containerStatuses}' > "logs/$name-status.json"
+            k logs "$p" --all-containers --timestamps > "logs/$name-current.log" 2>&1
+            k logs "$p" --all-containers --timestamps --previous > "logs/$name-previous.log" 2>&1
+            if [[ "$name" == deepspeed-launcher-* ]]; then
+              k exec "$p" -- bash -c 'hostname; cat /etc/mpi/hostfile; cat /tmp/mpi-hostnames; cat /tmp/mpi-stderr >&2' > "logs/$name-live.txt" 2>&1
+              cat "logs/$name-current.log" "logs/$name-previous.log"
+            fi
+          done
+          cat deployments.txt
+          exit 0
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -70,5 +135,8 @@ jobs:
             run.log
             objects.yaml
             controller.log
+            deployments.txt
+            hostfile-configmap.yaml
             pods.txt
-            pod-logs.txt
+            runner.txt
+            logs/
