@@ -1,0 +1,30 @@
+name: TrainJob resume deadline reproduction
+on:
+  push:
+    branches: [repro/resume-deadline]
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: kubeflow/trainer
+          ref: d64828fae10d1e5a3027053d187e5511424097bd
+          path: trainer
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: trainer/go.mod
+          cache: false
+      - name: Check resume timing with a fake client and clock
+        working-directory: trainer
+        run: |
+          git rev-parse HEAD
+          cp ../resume_deadline_test.go pkg/controller/
+          go test -mod=readonly ./pkg/controller -run '^Test(ResumeDeadline|ReconcileDeadline)$' -count=1 -v
