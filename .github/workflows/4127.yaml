@@ -1,0 +1,33 @@
+name: "#4127 Go tests"
+
+on:
+  push:
+    branches: [repro/4127]
+  workflow_dispatch:
+
+jobs:
+  go-tests:
+    name: unit, integration and lint (#4127)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GOPATH: ${{ github.workspace }}/go
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}/go/src/github.com/kubeflow/trainer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: abhishekKokadwar/trainer
+          ref: wip/4127-review
+          path: go/src/github.com/kubeflow/trainer
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/src/github.com/kubeflow/trainer/go.mod
+      - name: make test
+        run: make test
+      - name: make test-integration
+        run: make test-integration
+      - name: make golangci-lint
+        if: always()
+        run: make golangci-lint
