@@ -1,0 +1,33 @@
+name: "#4611 IsControlledBy Go tests"
+
+on:
+  push:
+    branches: [repro/4611-controlled]
+  workflow_dispatch:
+
+jobs:
+  go-tests:
+    name: unit, integration and lint (#4611 IsControlledBy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GOPATH: ${{ github.workspace }}/go
+    defaults:
+      run:
+        working-directory: ${{ github.workspace }}/go/src/github.com/kubeflow/trainer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: abhishekKokadwar/trainer
+          ref: wip/4611-controlled-by
+          path: go/src/github.com/kubeflow/trainer
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/src/github.com/kubeflow/trainer/go.mod
+      - name: make test
+        run: make test
+      - name: make test-integration
+        run: make test-integration
+      - name: make golangci-lint
+        if: always()
+        run: make golangci-lint
