@@ -1,13 +1,13 @@
-name: "#4611 IsControlledBy Go tests"
+name: "#4701 review fixes Go tests"
 
 on:
   push:
-    branches: [repro/4611-controlled]
+    branches: [repro/4701-review]
   workflow_dispatch:
 
 jobs:
   go-tests:
-    name: unit, integration and lint (#4611 IsControlledBy)
+    name: unit, integration and lint (#4701 review fixes)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: abhishekKokadwar/trainer
-          ref: wip/4611-controlled-by
+          ref: wip/4701-review
           path: go/src/github.com/kubeflow/trainer
       - uses: actions/setup-go@v5
         with:
