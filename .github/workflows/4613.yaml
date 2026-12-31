@@ -1,13 +1,12 @@
-name: "#4701 review fixes Go tests"
+name: "#4613 rebase checks"
 
 on:
   push:
-    branches: [repro/4701-review]
-  workflow_dispatch:
+    branches: [repro/4613-rebase]
 
 jobs:
-  go-tests:
-    name: unit, integration and lint (#4701 review fixes)
+  go-checks:
+    name: generate, unit, integration and lint
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -19,11 +18,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: abhishekKokadwar/trainer
-          ref: wip/4701-review
+          ref: wip/4613-rebase
           path: go/src/github.com/kubeflow/trainer
       - uses: actions/setup-go@v5
         with:
           go-version-file: go/src/github.com/kubeflow/trainer/go.mod
+      - name: make generate
+        run: |
+          make generate
+          git diff --exit-code
       - name: make test
         run: make test
       - name: make test-integration
